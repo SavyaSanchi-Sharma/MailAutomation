@@ -1,249 +1,154 @@
 import os
-import os.path
 import base64
-import time
 import mimetypes
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
-from email.mime.application import MIMEApplication
-import gspread
-from dotenv import load_dotenv
 
+from datetime import datetime, timezone
+from pathlib import Path
+from datetime import datetime
+from email.message import EmailMessage
+
+import gspread
+
+from dotenv import load_dotenv
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
-import google.auth.exceptions
 
-load_dotenv('project.env')
+load_dotenv(".env")
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/gmail.send"
+    "https://www.googleapis.com/auth/gmail.send",
 ]
 
-CLIENT_SECRET_FILE = os.getenv('OAUTH_CLIENT_SECRET_FILE')
-TOKEN_FILE = 'token.json'
+CLIENT_SECRET_FILE = os.environ["OAUTH_CLIENT_SECRET_FILE"]
+TOKEN_FILE = Path("tokens.json")
 
-SHEET_ID = os.getenv('SHEET_ID')
-SHEET_NAME = os.getenv('SHEET_NAME')
-ATTACHMENT_COLUMN_NAME = os.getenv('ATTACHMENT_COLUMN_NAME', 'Attachment Local Path')
+SHEET_ID = os.environ["SHEET_ID"]
+SHEET_NAME = os.environ["SHEET_NAME"]
 
-if not CLIENT_SECRET_FILE:
-    raise ValueError("OAUTH_CLIENT_SECRET_FILE environment variable not set.")
-if not SHEET_ID or not SHEET_NAME:
-    raise ValueError("SHEET_ID or SHEET_NAME environment variable not set.")
-
-
-def authenticate_user():
+def authenticate():
     creds = None
-    if os.path.exists(TOKEN_FILE):
+
+    if TOKEN_FILE.exists():
         try:
-            creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
-        except Exception as e:
-            print(f"Error loading token file ({TOKEN_FILE}): {e}. Will attempt re-authentication.")
-            creds = None
+            creds = Credentials.from_authorized_user_file(
+                str(TOKEN_FILE), SCOPES
+            )
+        except ValueError:
+            print(f"Invalid OAuth token cache in {TOKEN_FILE}. Starting Google sign-in.")
 
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
-            try:
-                creds.refresh(Request())
-                print("Credentials refreshed successfully.")
-            except google.auth.exceptions.RefreshError as e:
-                print(f"Error refreshing token: {e}. User interaction required for re-authentication.")
-                creds = None
-                if os.path.exists(TOKEN_FILE):
-                    try:
-                        os.remove(TOKEN_FILE)
-                        print(f"Removed invalid token file: {TOKEN_FILE}")
-                    except OSError as rm_err:
-                        print(f"Error removing token file: {rm_err}")
-            except Exception as e:
-                print(f"Unexpected error during token refresh: {e}")
-                creds = None
+            creds.refresh(Request())
+        else:
+            flow = InstalledAppFlow.from_client_secrets_file(
+                CLIENT_SECRET_FILE, SCOPES
+            )
+            creds = flow.run_local_server(
+                port=0,
+                login_hint="savyasanchisharma.official@gmail.com"
+            )
 
-        if not creds or not creds.valid:
-            if not os.path.exists(CLIENT_SECRET_FILE):
-                raise FileNotFoundError(
-                    f"OAuth Client Secret file not found at: {CLIENT_SECRET_FILE}. "
-                    "Download it from Google Cloud Console (Credentials -> OAuth 2.0 Client IDs)."
-                )
-            try:
-                flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRET_FILE, SCOPES)
-                creds = flow.run_local_server(port=0)
-            except Exception as e:
-                print(f"Error during authentication flow: {e}")
-                return None
-
-        try:
-            with open(TOKEN_FILE, 'w') as token:
-                token.write(creds.to_json())
-        except IOError as e:
-            print(f"Error saving token file: {e}")
-
-    if not creds or not creds.valid:
-        print("Could not obtain valid user credentials.")
-        return None
+        TOKEN_FILE.write_text(creds.to_json())
+        TOKEN_FILE.chmod(0o600)
 
     return creds
 
+def send_email(service, recipient, subject, body, attachment=None):
+    msg = EmailMessage()
 
-def SendEmail(service, to_MailID, subject, message, attachment_path=None):
-    msg = MIMEMultipart()
-    msg['To'] = to_MailID
-    msg['Subject'] = subject
-    message=message.lstrip()
-    html_message = f"""
-    <html>
-        <body style="font-family: Arial, sans-serif;">
-            <pre style="white-space: pre-wrap; font-family: inherit;">
-{message}
-            </pre>
-        </body>
-    </html>
-    """# Attach the message as HTML to prevent wrapping
-    part = MIMEText(html_message, 'html', 'utf-8')
-    msg.attach(part)
+    msg["To"] = recipient
+    msg["Subject"] = subject
 
-    # --- Attachment Handling ---
-    if attachment_path and os.path.exists(attachment_path):
-        content_type, encoding = mimetypes.guess_type(attachment_path)
-        if content_type is None or encoding is not None:
-            content_type = 'application/octet-stream'
-        main_type, sub_type = content_type.split('/', 1)
-        try:
-            with open(attachment_path, 'rb') as fp:
-                if main_type == 'application':
-                    part = MIMEApplication(fp.read(), _subtype=sub_type)
-                else:
-                    part = MIMEApplication(fp.read(), _subtype=sub_type)
-            filename = os.path.basename(attachment_path)
-            part.add_header('Content-Disposition', 'attachment', filename=filename)
-            msg.attach(part)
-        except FileNotFoundError:
-            print(f"   WARN: Attachment file not found at: {attachment_path}. Sending without attachment.")
-        except Exception as e:
-            print(f"   ERROR: Failed to read or attach file {attachment_path}: {e}. Sending without attachment.")
-    elif attachment_path:
-        print(f"   WARN: Attachment file specified but not found: {attachment_path}. Sending without attachment.")
+    msg.set_content(body)
 
-    try:
-        raw_message_bytes = msg.as_bytes()
-        encoded_message = base64.urlsafe_b64encode(raw_message_bytes).decode()
-        body = {'raw': encoded_message}
-        service.users().messages().send(userId='me', body=body).execute()
-        return True
-    except HttpError as error:
-        print(f"Failed to send email to {to_MailID} due to HttpError: {error.status_code} {error.reason}")
-        return False
-    except Exception as e:
-        print(f"An unexpected error occurred sending email to {to_MailID}: {e}")
-        return False
+    if attachment:
+        path = Path(attachment).expanduser()
 
+        mime_type = (
+            mimetypes.guess_type(path.name)[0]
+            or "application/octet-stream"
+        )
+
+        main_type, sub_type = mime_type.split("/", 1)
+
+        msg.add_attachment(
+            path.read_bytes(),
+            maintype=main_type,
+            subtype=sub_type,
+            filename=path.name
+        )
+
+    raw = base64.urlsafe_b64encode(
+        msg.as_bytes()
+    ).decode()
+
+    return service.users().messages().send(
+        userId="me",
+        body={"raw": raw}
+    ).execute()
 
 def main():
-    user_creds = None
-    gmail_service = None
-    gspread_client = None
+    creds = authenticate()
 
-    try:
-        user_creds = authenticate_user()
-        if not user_creds:
-            return
-    except FileNotFoundError as e:
-        print(f"Error: {e}")
-        return
-    except Exception as e:
-        print(f"An unexpected error occurred during authentication setup: {e}")
-        return
+    service = build("gmail", "v1", credentials=creds)
 
-    try:
-        gmail_service = build('gmail', 'v1', credentials=user_creds)
-        gspread_client = gspread.authorize(user_creds)
-    except Exception as e:
-        print(f"Error building API services: {e}")
-        return
+    sheet = gspread.authorize(creds).open_by_key(
+        SHEET_ID
+    ).worksheet(SHEET_NAME)
 
-    try:
-        sheet = gspread_client.open_by_key(SHEET_ID).worksheet(SHEET_NAME)
-        data = sheet.get_all_values()
-        if not data:
-            return
-        headers = data[0]
-    except gspread.exceptions.APIError as e:
-        print(f"Error accessing spreadsheet via gspread API: {e}")
-        return
-    except Exception as e:
-        print(f"An unexpected error occurred accessing the sheet: {e}")
-        return
+    headers = sheet.row_values(1)
+    required_headers = {
+        "Email ID", "Subject", "Body", "Attachment Local Path", "Status", "Sent On"
+    }
+    missing_headers = required_headers.difference(headers)
+    if missing_headers:
+        raise ValueError(f"Missing sheet columns: {', '.join(sorted(missing_headers))}")
 
-    try:
-        emailIndex = headers.index("Email ID")
-        subjectIndex = headers.index("Subject")
-        bodyIndex = headers.index("Body")
-        statusIndex = headers.index("Status")
-        attachmentIndex = headers.index(ATTACHMENT_COLUMN_NAME)
-    except ValueError as e:
-        print(f"Error: Required column header not found in spreadsheet: {e}")
-        return
-
-    emails_attempted = 0
-    emails_sent = 0
-    emails_failed = 0
-    rows_processed = 0
-
-    for i, row in enumerate(data[1:], start=2):
-        rows_processed += 1
-        if len(row) <= max(emailIndex, subjectIndex, bodyIndex, statusIndex):
+    status_column = headers.index("Status") + 1
+    sent_on_column = headers.index("Sent On") + 1
+    sent = 0
+    for row_number, row in enumerate(sheet.get_all_records(), start=2):
+        if str(row["Status"]).strip().casefold() != "approved":
             continue
 
-        to_MailID = row[emailIndex].strip()
-        subject = row[subjectIndex].strip()
-        message = row[bodyIndex].strip()
-        
-        attachment_path = None
+        recipient = str(row["Email ID"]).strip()
+        subject = str(row["Subject"]).strip()
+        body = str(row["Body"]).strip()
+        attachment = str(row["Attachment Local Path"]).strip()
+        if not recipient or not (subject or body):
+            print(f"Row {row_number} skipped. Add a recipient and a subject or body.")
+            continue
+        if attachment and not Path(attachment).expanduser().is_file():
+            print(f"Row {row_number} skipped. The attachment path is not a local file.")
+            continue
+
+        sheet.update_cell(row_number, status_column, "Sending")
         try:
-             path_from_sheet = row[attachmentIndex].strip()
-             if path_from_sheet: # Only assign if not empty
-                  attachment_path = path_from_sheet
-        except IndexError:
-             print(f"   INFO: Row {i} missing data in '{ATTACHMENT_COLUMN_NAME}' column.")
-
-        try:
-            current_status = row[statusIndex].strip().lower()
-        except IndexError:
-            current_status = ""
-
-        if not to_MailID:
+            send_email(service, recipient, subject, body, attachment)
+        except Exception as error:
+            print(f"Row {row_number} could not be confirmed sent: {error}")
+            print("Check Gmail Sent before changing the row back to Approved.")
             continue
-        if not subject and not message:
-            continue
+        sent_on = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        sheet.batch_update(
+            [
+                {
+                    "range": gspread.utils.rowcol_to_a1(row_number, status_column),
+                    "values": [["Sent"]],
+                },
+                {
+                    "range": gspread.utils.rowcol_to_a1(row_number, sent_on_column),
+                    "values": [[sent_on]],
+                },
+            ]
+        )
+        sent += 1
 
-        if current_status != "sent":
-            emails_attempted += 1
-            success = SendEmail(gmail_service, to_MailID, subject, message,attachment_path)
-
-            if success:
-                emails_sent += 1
-                try:
-                    sheet.update_cell(i, statusIndex + 1, "Sent")
-                except gspread.exceptions.APIError as e:
-                    print(f"Failed to update sheet status for row {i}: {e}")
-                time.sleep(1.5)
-            else:
-                emails_failed += 1
-                try:
-                    sheet.update_cell(i, statusIndex + 1, "Failed")
-                except gspread.exceptions.APIError as e:
-                    print(f"Failed to update sheet status for row {i} after send error: {e}")
-                time.sleep(0.5)
-
-    print(f"Rows Processed: {rows_processed}")
-    print(f"Emails Attempted: {emails_attempted}")
-    print(f"Emails Sent: {emails_sent}")
-    print(f"Emails Failed: {emails_failed}")
+    print(f"Emails sent: {sent}")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
